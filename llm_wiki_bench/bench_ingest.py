@@ -2253,6 +2253,26 @@ def auto_fix_bench():
 
 
 
+_EMPTY_DIGEST_CONTENT = ("", "(to be filled)", "- (to be filled)")
+
+
+def _find_digest_section(body: str, section: str) -> re.Match[str] | None:
+    return re.search(
+        rf"^##[ \t]+{re.escape(section)}[ \t]*(?:\n|\Z)(.*?)(?=^##[ \t]|\Z)",
+        body,
+        re.MULTILINE | re.DOTALL,
+    )
+
+
+def _missing_digest_sections(body: str) -> list[str]:
+    missing = []
+    for section in _DIGEST_REQUIRED_SECTIONS:
+        match = _find_digest_section(body, section)
+        if match is None or match.group(1).strip() in _EMPTY_DIGEST_CONTENT:
+            missing.append(section)
+    return missing
+
+
 def llm_fix_incomplete_digests() -> int:
     """Use the LLM to complete incomplete digest pages.
 
@@ -2282,17 +2302,7 @@ def llm_fix_incomplete_digests() -> int:
             continue
         _, fm_text, body = result
 
-        missing = []
-        for section in _DIGEST_REQUIRED_SECTIONS:
-            if f"## {section}" not in body:
-                missing.append(section)
-            else:
-                pattern = rf'## {re.escape(section)}\s*\n(.*?)(?=\n## |\Z)'
-                m = re.search(pattern, body, re.DOTALL)
-                if m:
-                    content = m.group(1).strip()
-                    if not content or content in ("(to be filled)", "- (to be filled)"):
-                        missing.append(section)
+        missing = _missing_digest_sections(body)
 
         if not missing:
             continue
@@ -2366,7 +2376,8 @@ Only output sections that need to be added (starting with ##), do not output exi
             r = config.split_frontmatter(digest_text)
             if r is None:
                 continue
-            before, fm, body = r
+            _, _, body = r
+            original_body = body
 
             llm_sections = {}
             current_sec = None
@@ -2383,16 +2394,24 @@ Only output sections that need to be added (starting with ##), do not output exi
                 llm_sections[current_sec] = "\n".join(current_lines)
 
             for section in missing:
-                if section not in llm_sections:
+                _, _, content = llm_sections.get(section, "").partition("\n")
+                if content.strip() in _EMPTY_DIGEST_CONTENT:
                     continue
-                placeholder_pattern = rf'## {re.escape(section)}\s*\n\(?to be filled\)?\s*'
-                if re.search(placeholder_pattern, body):
-                    body = re.sub(placeholder_pattern, llm_sections[section] + "\n", body)
-                elif f"## {section}" not in body:
-                    body = body.rstrip() + "\n\n" + llm_sections[section] + "\n"
+                section_text = f"## {section}\n{content.rstrip()}"
+                match = _find_digest_section(body, section)
+                if match is None:
+                    body = body.rstrip("\n") + "\n\n" + section_text + "\n"
+                elif match.group(1).strip() in _EMPTY_DIGEST_CONTENT:
+                    following = body[match.end():]
+                    separator = "\n\n" if following else "\n"
+                    body = body[:match.start()] + section_text + separator + following
 
-            new_text = f"---\n{fm}\n---\n{body}"
-            md.write_text(new_text, encoding="utf-8")
+            if body == original_body:
+                continue
+            frontmatter_end = len(digest_text) - len(original_body)
+            md.write_text(digest_text[:frontmatter_end] + body, encoding="utf-8")
+            if _missing_digest_sections(body):
+                continue
             fixed += 1
             fixed_names.append(f"sources/digests/{md.name}")
             print(f"    ✅ {md.name} — completed [{', '.join(missing)}]")
